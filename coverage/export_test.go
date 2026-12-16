@@ -2,15 +2,22 @@ package coverage
 
 import (
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/magodo/azure-rest-api-index/azidx"
 )
 
-const testIndexRelease = "index-2026-07-27"
+const (
+	testIndexRelease = "index-2026-07-27"
+	testIndexSHA256  = "aad0a3b6a91d6d3774873a259102070032111fec0f92d373a0aa3baaf9c5bb72"
+)
 
 var pinnedTestIndex *azidx.Index
 
@@ -19,12 +26,12 @@ var pinnedTestIndex *azidx.Index
 func SetupPinnedIndex(t *testing.T) string {
 	t.Helper()
 
-	previousIndexURL, previousRepoURL, previousCache := indexFileURL, azureRepoURL, indexCache
+	previousReleaseURL, previousRepoURL, previousCache := indexReleaseURL, azureRepoURL, indexCache
 	t.Cleanup(func() {
-		indexFileURL, azureRepoURL, indexCache = previousIndexURL, previousRepoURL, previousCache
+		indexReleaseURL, azureRepoURL, indexCache = previousReleaseURL, previousRepoURL, previousCache
 	})
 
-	indexFileURL = "https://github.com/teowa/azure-rest-api-index-file/releases/download/" + testIndexRelease + "/index.json.zip"
+	indexReleaseURL = serveTestIndexRelease(t, "sha256:"+testIndexSHA256)
 	indexCache = pinnedTestIndex
 	index, err := GetIndex("")
 	if err != nil {
@@ -54,14 +61,14 @@ func SetupPinnedIndexCacheFile(t *testing.T) (cacheFile, repoURL string) {
 	}
 
 	indexCache = nil
-	indexFileURL = "http://127.0.0.1:0/index-download-disabled"
+	indexReleaseURL = "http://127.0.0.1:0/index-download-disabled"
 	return cacheFile, repoURL
 }
 
 func TestSetupPinnedIndex(t *testing.T) {
-	previousIndexURL, previousRepoURL, previousCache := indexFileURL, azureRepoURL, indexCache
+	previousReleaseURL, previousRepoURL, previousCache := indexReleaseURL, azureRepoURL, indexCache
 	t.Cleanup(func() {
-		indexFileURL, azureRepoURL, indexCache = previousIndexURL, previousRepoURL, previousCache
+		indexReleaseURL, azureRepoURL, indexCache = previousReleaseURL, previousRepoURL, previousCache
 	})
 	staleIndex := &azidx.Index{Commit: "stale"}
 	indexCache = staleIndex
@@ -81,7 +88,44 @@ func TestSetupPinnedIndex(t *testing.T) {
 		}
 	})
 
-	if indexFileURL != previousIndexURL || azureRepoURL != previousRepoURL || indexCache != staleIndex {
+	if indexReleaseURL != previousReleaseURL || azureRepoURL != previousRepoURL || indexCache != staleIndex {
 		t.Fatal("pinned setup did not restore the previous index configuration")
 	}
+}
+
+func TestGetIndexRejectsDigestMismatch(t *testing.T) {
+	SetupPinnedIndex(t)
+	indexCache = nil
+	indexReleaseURL = serveTestIndexRelease(t, "sha256:"+strings.Repeat("0", 64))
+
+	if _, err := GetIndex(""); err == nil || !strings.Contains(err.Error(), "SHA-256 mismatch") {
+		t.Fatalf("expected a SHA-256 mismatch, got %v", err)
+	}
+	if indexCache != nil {
+		t.Fatal("unverified index must not be cached")
+	}
+}
+
+func TestGetIndexRequiresPublishedDigest(t *testing.T) {
+	previousReleaseURL, previousCache := indexReleaseURL, indexCache
+	t.Cleanup(func() {
+		indexReleaseURL, indexCache = previousReleaseURL, previousCache
+	})
+	indexReleaseURL = serveTestIndexRelease(t, "")
+	indexCache = nil
+
+	if _, err := GetIndex(""); err == nil || !strings.Contains(err.Error(), "does not provide a valid SHA-256 digest") {
+		t.Fatalf("expected a missing digest error, got %v", err)
+	}
+}
+
+func serveTestIndexRelease(t *testing.T, digest string) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if _, err := fmt.Fprintf(w, `{"tag_name":%q,"assets":[{"name":"index.json.zip","digest":%q}]}`, testIndexRelease, digest); err != nil {
+			t.Error(err)
+		}
+	}))
+	t.Cleanup(server.Close)
+	return server.URL
 }

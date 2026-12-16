@@ -76,6 +76,11 @@ provider "azurerm" {
   features {}
 }
 
+variable "mariadb_administrator_password" {
+  type      = string
+  sensitive = true
+}
+
 resource "azurerm_resource_group" "example" {
   name     = "example-resources"
   location = "West Europe"
@@ -87,7 +92,7 @@ resource "azurerm_mariadb_server" "example" {
   resource_group_name = azurerm_resource_group.example.name
 
   administrator_login          = "mariadbadmin"
-  administrator_login_password = "H@Sh1CoR3!"
+  administrator_login_password = var.mariadb_administrator_password
 
   sku_name   = "B_Gen5_2"
   storage_mb = 5120

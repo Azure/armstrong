@@ -3,6 +3,8 @@ package coverage
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,9 +20,21 @@ import (
 )
 
 var (
-	indexFileURL = "https://github.com/teowa/azure-rest-api-index-file/releases/latest/download/index.json.zip"
-	azureRepoURL = "https://raw.githubusercontent.com/Azure/azure-rest-api-specs/main/specification/"
+	indexReleaseURL = "https://api.github.com/repos/teowa/azure-rest-api-index-file/releases/latest"
+	azureRepoURL    = "https://raw.githubusercontent.com/Azure/azure-rest-api-specs/main/specification/"
 )
+
+var indexHTTPClient = &http.Client{
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many index download redirects")
+		}
+		if req.URL.Scheme != "https" || (req.URL.Host != "github.com" && req.URL.Host != "release-assets.githubusercontent.com") {
+			return fmt.Errorf("disallowed index download redirect to %s://%s", req.URL.Scheme, req.URL.Host)
+		}
+		return nil
+	},
+}
 
 var indexCache *azidx.Index
 
@@ -95,9 +109,18 @@ func GetIndex(indexFilePath string) (*azidx.Index, error) {
 		}
 	}
 
-	resp, err := http.Get(indexFileURL)
+	indexFileURL, indexFileSHA256, err := getIndexReleaseAsset()
+	if err != nil {
+		return nil, err
+	}
+
+	resp, err := indexHTTPClient.Get(indexFileURL)
 	if err != nil {
 		return nil, fmt.Errorf("get index file from %v: %+v", indexFileURL, err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		_ = resp.Body.Close()
+		return nil, fmt.Errorf("download index file: unexpected HTTP status %s", resp.Status)
 	}
 
 	logrus.Infof("downloading index file from %s", indexFileURL)
@@ -109,6 +132,9 @@ func GetIndex(indexFilePath string) (*azidx.Index, error) {
 	}
 	if err := resp.Body.Close(); err != nil {
 		return nil, fmt.Errorf("close index file response: %+v", err)
+	}
+	if got := fmt.Sprintf("%x", sha256.Sum256(b)); got != indexFileSHA256 {
+		return nil, fmt.Errorf("index archive SHA-256 mismatch: got %s, expected %s", got, indexFileSHA256)
 	}
 
 	zipReader, err := zip.NewReader(bytes.NewReader(b), int64(len(b)))
@@ -158,6 +184,45 @@ func GetIndex(indexFilePath string) (*azidx.Index, error) {
 	return indexCache, nil
 }
 
+func getIndexReleaseAsset() (string, string, error) {
+	resp, err := indexHTTPClient.Get(indexReleaseURL)
+	if err != nil {
+		return "", "", fmt.Errorf("get index release metadata: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("get index release metadata: unexpected HTTP status %s", resp.Status)
+	}
+
+	var release struct {
+		TagName string `json:"tag_name"`
+		Assets  []struct {
+			Name   string `json:"name"`
+			Digest string `json:"digest"`
+		} `json:"assets"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
+		return "", "", fmt.Errorf("decode index release metadata: %w", err)
+	}
+	if release.TagName == "" {
+		return "", "", fmt.Errorf("index release metadata is missing its tag")
+	}
+	for _, asset := range release.Assets {
+		if asset.Name != "index.json.zip" {
+			continue
+		}
+		digest, ok := strings.CutPrefix(asset.Digest, "sha256:")
+		rawDigest, err := hex.DecodeString(digest)
+		if !ok || err != nil || len(rawDigest) != sha256.Size {
+			return "", "", fmt.Errorf("index release %q does not provide a valid SHA-256 digest", release.TagName)
+		}
+
+		downloadURL := "https://github.com/teowa/azure-rest-api-index-file/releases/download/" + url.PathEscape(release.TagName) + "/index.json.zip"
+		return downloadURL, strings.ToLower(digest), nil
+	}
+	return "", "", fmt.Errorf("index release %q does not contain index.json.zip", release.TagName)
+}
+
 type SwaggerModel struct {
 	ApiPath     string
 	ModelName   string
@@ -165,8 +230,8 @@ type SwaggerModel struct {
 	OperationID string
 }
 
-// GetModelInfoFromIndex will try to download online index from https://github.com/teowa/azure-rest-api-index-file, and get model info from it
-// if the index is already downloaded as in {indexFilePath}, it will use the cached index
+// GetModelInfoFromIndex gets model info from a cached index file if present,
+// otherwise it downloads the latest online index and verifies its published digest.
 func GetModelInfoFromIndex(resourceId, apiVersion, method, indexFilePath string) (*SwaggerModel, error) {
 	index, err := GetIndex(indexFilePath)
 	if err != nil {
